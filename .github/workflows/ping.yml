@@ -1,0 +1,57 @@
+# Notices when the database is down or the archive is stale (FOR-12) and keeps the Supabase project awake (FOR-53).
+# About every 30 minutes it calls
+# `GET /health` on the deployed `api` function with a shared secret. The function runs one query on
+# `worker_runs`, which counts as database activity. It writes nothing. GitHub may start a scheduled
+# run late or drop it, most at the start of an hour, so it runs at minutes 11 and 41 (UTC).
+# Secrets (repository settings): SUPABASE_URL (the project URL, no trailing slash) and PING_SECRET
+# (the same value as the function's PING_SECRET). The secret is never printed.
+name: ping
+
+on:
+  schedule:
+    - cron: "11,41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: none
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: GET /health answers 200 {"ok":true}
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          PING_SECRET: ${{ secrets.PING_SECRET }}
+        run: |
+          set -u
+          body="$(mktemp)"
+          # curl retries a timeout and its own transient statuses (408, 429, 500, 502, 503, 504). It does
+          # not retry a refused connection or a 540.
+          status="$(curl --silent --show-error --max-time 20 \
+            --retry 3 --retry-delay 10 \
+            --output "$body" --write-out '%{http_code}' \
+            -H "x-ping-secret: $PING_SECRET" \
+            "$SUPABASE_URL/functions/v1/api/health")" || { echo "::error::request failed"; exit 1; }
+          echo "status: $status"
+          if [ "$status" = "540" ]; then
+            echo "::error::status 540: the Supabase project is paused. A person must press Resume in the Supabase dashboard."
+            exit 1
+          fi
+          if [ "$status" = "503" ]; then
+            echo "::error::status 503: the archive is stale (no successful sx-archiver run in 15 minutes), PING_SECRET is not set on the function, or the platform could not run the function."
+            exit 1
+          fi
+          if [ "$status" = "500" ]; then
+            echo "::error::status 500: the api could not query the database, or failed before it. See the function's log."
+            exit 1
+          fi
+          if [ "$status" != "200" ]; then
+            echo "::error::expected 200 from /health, got $status"
+            exit 1
+          fi
+          if [ "$(tr -d ' \n' < "$body")" != '{"ok":true}' ]; then
+            echo "::error::200 without the body {\"ok\":true}"
+            exit 1
+          fi
